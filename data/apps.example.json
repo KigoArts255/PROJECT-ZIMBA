@@ -1,0 +1,6 @@
+{
+  "applications": {
+    "chrome": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "vscode": "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe"
+  }
+}
