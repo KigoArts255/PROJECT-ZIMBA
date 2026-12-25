@@ -17,6 +17,8 @@ def test_auth_required_on_every_api_route(client):
     for method, path in [
         ("post", "/api/chat"), ("post", "/api/confirm"), ("get", "/api/tools"), ("get", "/api/notifications"),
         ("get", "/api/memories"), ("delete", "/api/memories/1"), ("get", "/api/audit"),
+        ("get", "/api/battery"), ("post", "/api/voice/muted"),
+        ("get", "/api/docs"), ("get", "/api/docs/ZIMBA_SRS.pdf"),
     ]:
         assert getattr(client, method)(path).status_code == 401, path
         assert getattr(client, method)(path, headers={"X-Zimba-Token": "wrong"}).status_code == 401, path
@@ -33,8 +35,9 @@ def test_docs_and_openapi_disabled(client):
 def test_index_injects_token_and_sets_csp(client, settings):
     r = client.get("/")
     assert r.status_code == 200 and settings.api_token in r.text and "__ZIMBA_TOKEN__" not in r.text
-    assert "default-src" in r.headers["content-security-policy"] and r.headers["cache-control"] == "no-store"
-    assert client.get("/static/app.js").status_code == 200 and client.get("/static/styles.css").status_code == 200
+    assert "default-src" in r.headers["content-security-policy"] and r.headers["cache-control"].startswith("no-store")
+    assert client.get("/frontend/app.js").status_code == 200 and client.get("/frontend/styles.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 404
 
 
 def test_chat_validation(client):
@@ -105,6 +108,54 @@ def test_tools_and_audit_endpoints(client):
     assert {"open_application", "delete_file"} <= names
     entries = client.get("/api/audit?limit=5", headers=HEADERS).json()["entries"]
     assert entries and entries[0]["tool"] == "get_time"
+
+
+def test_battery_endpoint_when_watch_is_off(client):
+    body = client.get("/api/battery", headers=HEADERS).json()
+    assert body["available"] is False and body["threshold"] == 10 and body["notified"] is False
+
+
+def test_battery_endpoint_reports_low_battery(env):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.config import load_settings
+    from app.main import create_app
+
+    settings = load_settings({**env, "ZIMBA_BATTERY_WATCH": "on"})
+    app = create_app(settings)
+    app.state.battery._sensor = lambda: SimpleNamespace(percent=6, power_plugged=False)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as c:
+        app.state.battery.stop()  # control the poll timing instead of racing the background thread
+        app.state.battery.poll()
+        body = c.get("/api/battery", headers=HEADERS).json()
+    assert body["available"] is True and body["percent"] == 6 and body["low"] is True
+    assert body["notified"] is True and "plug in the charger" in body["message"]
+
+
+def test_docs_listing_and_download(client):
+    r = client.get("/api/docs", headers=HEADERS)
+    assert r.status_code == 200
+    documents = {d["name"]: d for d in r.json()["documents"]}
+    assert {"ZIMBA_SRS", "CHANGES"} <= set(documents)
+    formats = {f["format"]: f for f in documents["ZIMBA_SRS"]["formats"]}
+    assert {"pdf", "md"} <= set(formats)
+    assert formats["pdf"]["url"] == "/api/docs/ZIMBA_SRS.pdf" and formats["pdf"]["size"] > 0
+    download = client.get(formats["pdf"]["url"], headers=HEADERS)
+    assert download.status_code == 200 and download.content.startswith(b"%PDF")
+    assert download.headers["content-type"] == "application/pdf"
+    assert "attachment" in download.headers["content-disposition"]
+    assert "ZIMBA_SRS.pdf" in download.headers["content-disposition"]
+    assert download.headers["x-content-type-options"] == "nosniff"
+    markdown = client.get(formats["md"]["url"], headers=HEADERS)
+    assert markdown.status_code == 200 and "# ZIMBA" in markdown.text
+
+
+def test_docs_reject_unknown_or_traversal_names(client):
+    for name in ["README.pdf", "ZIMBA_SRS.exe", "ZIMBA_SRS", "secret.pdf", "ZIMBA_SRS.pdf.bak",
+                 "..%2F.env", "..%2Fbackend%2Fapp%2Fmain.py", "..%5C.env", "CHANGES.PDF"]:
+        assert client.get(f"/api/docs/{name}", headers=HEADERS).status_code == 404, name
 
 
 def test_rate_limit(env, settings):

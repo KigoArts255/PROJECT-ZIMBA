@@ -69,6 +69,39 @@ def test_parse_plain_json_fenced_and_garbage():
         ("what do you remember about me", "list_memories", {}),
         ("forget memory 3", "forget_memory", {"id": 3}),
         ("what apps can you open", "list_applications", {}),
+        # voice control
+        ("mute", "set_voice_muted", {"muted": True}),
+        ("be quiet", "set_voice_muted", {"muted": True}),
+        ("unmute", "set_voice_muted", {"muted": False}),
+        ("speak again", "set_voice_muted", {"muted": False}),
+        # web
+        ("search the web for weather in Dodoma", "web_search", {"query": "weather in Dodoma"}),
+        ("look up python docs online", "web_search", {"query": "python docs"}),
+        ("open website example.com", "open_website", {"url": "example.com"}),
+        ("open example.com in browser", "open_website", {"url": "example.com"}),
+        # Windows settings
+        ("open Bluetooth settings", "open_windows_setting", {"setting": "bluetooth"}),
+        ("open display settings", "open_windows_setting", {"setting": "display"}),
+        ("open settings", "open_windows_setting", {"setting": "home"}),
+        # level 3 shell
+        ("run powershell Get-Date", "run_shell", {"shell": "powershell", "command": "Get-Date"}),
+        ("run dir in cmd", "run_shell", {"shell": "cmd", "command": "dir"}),
+        # running apps
+        ("list running apps", "list_running_apps", {}),
+        ("close notepad", "close_application", {"name": "notepad"}),
+        # files
+        ("list files in docs", "list_directory", {"path": "docs"}),
+        ("list files", "list_directory", {}),
+        ("move a.txt to b.txt", "move_path", {"source": "a.txt", "destination": "b.txt"}),
+        ("copy a.txt to b.txt", "copy_path", {"source": "a.txt", "destination": "b.txt"}),
+        ("rename a.txt to b.txt", "rename_path", {"path": "a.txt", "new_name": "b.txt"}),
+        ("organize folder docs", "organize_folder", {"path": "docs"}),
+        ("organize this folder", "organize_folder", {}),
+        # calendar and email
+        ("list upcoming events", "list_upcoming_events", {}),
+        ("what's on my calendar", "list_upcoming_events", {}),
+        ("draft email to bob@example.com about party", "draft_email", {"to": "bob@example.com", "subject": "party", "body": "Hello,\n\nparty"}),
+        ("email alice@example.com subject hi saying hello", "draft_email", {"to": "alice@example.com", "subject": "hi", "body": "hello"}),
     ],
 )
 def test_rule_intents(text, tool, args):
@@ -76,9 +109,28 @@ def test_rule_intents(text, tool, args):
     assert parsed == {"name": tool, "arguments": args}
 
 
+def test_rule_calendar_event_parsing():
+    import datetime as dt
+
+    tomorrow = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+    _, parsed = parse_model_output(RuleProvider()._match("add event meeting tomorrow at 5pm"))
+    assert parsed == {"name": "add_calendar_event", "arguments": {"title": "meeting", "date": tomorrow, "time": "5pm"}}
+
+    _, parsed = parse_model_output(RuleProvider()._match("add event Team sync on 2030-01-10 at 09:30"))
+    assert parsed == {"name": "add_calendar_event", "arguments": {"title": "Team sync", "date": "2030-01-10", "time": "09:30"}}
+
+    reply, parsed = parse_model_output(RuleProvider()._match("add event at 5pm"))
+    assert parsed is None and "call the event" in reply
+
+
+def test_rule_help_lists_new_capabilities():
+    reply, call = parse_model_output(RuleProvider()._match("what can you do"))
+    assert call is None and "search the web" in reply and "calendar" in reply and "email" in reply
+
+
 def test_rule_fallbacks():
     assert "offline mode" in parse_model_output(RuleProvider()._match("tell me a joke"))[0]
-    assert parse_model_output(RuleProvider()._match("Zimba"))[0] == "Yes?"
+    assert parse_model_output(RuleProvider()._match("Zimba"))[0] == "Welcome Sir"
     assert "built-in" in parse_model_output(RuleProvider()._match("what can you do"))[0] or True
     assert parse_model_output(RuleProvider()._match("look at this"))[1] is None
 
@@ -89,13 +141,57 @@ def test_offline_end_to_end(app, safe):
     res = orch.handle("what time is it")
     assert res.reply.startswith("It is ") and res.tool_events[0]["tool"] == "get_time"
     follow = orch.handle("create a folder inbox", res.conversation_id)
-    assert follow.conversation_id == res.conversation_id and (safe / "inbox").is_dir()
-    assert len(app.state.store.get_messages(res.conversation_id, 50)) == 4
+    assert follow.conversation_id == res.conversation_id
+    assert follow.tool_events[0]["status"] == "confirmation_required" and not (safe / "inbox").exists()
+    assert follow.confirmation["level"] == 2 and follow.confirmation["voice_confirm"] is True
+    assert "so" in follow.reply
+    done = orch.handle("so", res.conversation_id)
+    assert done.tool_events[0]["status"] == "ok" and (safe / "inbox").is_dir()
+    assert len(app.state.store.get_messages(res.conversation_id, 50)) == 6
 
 
 def test_unknown_conversation(app):
     with pytest.raises(ConversationNotFound):
         make(app, RuleProvider()).handle("hi", 424242)
+
+
+def test_level_2_confirmation_accepts_so_with_punctuation_and_cancel_word(app, safe):
+    orch = make(app, RuleProvider())
+    first = orch.handle("create a folder inbox")
+    assert first.confirmation["level"] == 2 and first.confirmation["tool"] == "create_folder"
+    assert first.confirmation["voice_confirm"] is True
+    assert first.confirmation["description"].startswith("Sir, can I create the folder ")
+
+    cancelled = orch.handle("cancel that", first.conversation_id)
+    assert cancelled.tool_events[0]["status"] == "cancelled"
+    assert not (safe / "inbox").exists()
+    assert app.state.manager.confirmations.latest() is None
+
+    again = orch.handle("create a folder inbox", first.conversation_id)
+    done = orch.handle("So.", first.conversation_id)
+    assert done.tool_events[0]["status"] == "ok" and (safe / "inbox").is_dir()
+
+
+def test_so_only_approves_the_latest_pending_action(app, safe):
+    orch = make(app, RuleProvider())
+    a = orch.handle("create a folder one")
+    b = orch.handle("create a folder two", a.conversation_id)
+    assert app.state.manager.confirmations.peek(a.confirmation["token"]) is not None
+    assert app.state.manager.confirmations.peek(b.confirmation["token"]) is not None
+
+    done = orch.handle("so", b.conversation_id)
+    assert done.tool_events[0]["status"] == "ok"
+    assert (safe / "two").is_dir() and not (safe / "one").exists()
+    assert app.state.manager.confirmations.peek(a.confirmation["token"]) is not None
+
+    later = orch.handle("so", b.conversation_id)
+    assert later.tool_events[0]["status"] == "ok" and (safe / "one").is_dir()
+
+
+def test_so_without_pending_action_is_a_normal_message(app):
+    res = make(app, RuleProvider()).handle("so")
+    assert res.tool_events == [] and res.confirmation is None
+    assert "offline mode" in res.reply
 
 
 def test_confirmation_stops_the_loop(app, safe):

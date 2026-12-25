@@ -25,12 +25,14 @@ class SpeechHost:
         wake_words: Iterable[str],
         wake_confidence: float,
         powershell: str = "powershell.exe",
+        voice_gender: str = "male",
     ) -> None:
         self._script = script
         self._on_event = on_event
         self._words = ",".join(wake_words)
         self._confidence = wake_confidence
         self._powershell = powershell
+        self._gender = voice_gender if voice_gender in ("male", "female", "any") else "male"
         self._proc = None
         self._lock = threading.Lock()
         self._stderr_tail: list = []
@@ -47,7 +49,7 @@ class SpeechHost:
         command = [
             self._powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(self._script), "-WakeWords", self._words,
-            "-WakeConfidence", str(self._confidence),
+            "-WakeConfidence", str(self._confidence), "-VoiceGender", self._gender,
         ]
         try:
             self._proc = subprocess.Popen(

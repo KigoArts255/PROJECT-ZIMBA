@@ -57,6 +57,15 @@ class Settings:
     awake_seconds: int = 30            # stays awake this long after the last thing you said
     command_seconds: int = 8           # how long to wait for you to speak after waking
     wake_confidence: float = 0.6       # 0-1, how sure the recognizer must be that it heard the wake word
+    clap_count: int = 3                # number of claps in a row that wakes ZIMBA
+    wake_greeting: str = "Welcome Sir"  # spoken when ZIMBA wakes without a same-breath command
+    voice_gender: str = "male"          # male | female | any (offline SAPI voice preference)
+    confirm_level: int = 2              # 2 = ask before level 2 and 3 actions; 3 = only level 3
+    scan_apps: bool = True              # scan Windows Start Menu, Desktop and installed-app registry
+    battery_watch: bool = True          # remind the user to plug in when the battery is low
+    battery_threshold: int = 10         # battery percentage that triggers the charger reminder
+    battery_poll_seconds: int = 30      # how often the battery is checked
+    shell_timeout_seconds: int = 30     # default / maximum time an approved shell command may run
 
 
 def _get_int(env: Mapping[str, str], key: str, default: int, low: int, high: int) -> int:
@@ -167,6 +176,12 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
     )
     if not wake_words or any(not w.replace(" ", "").isalpha() for w in wake_words):
         raise ConfigError("ZIMBA_WAKE_WORDS must be a comma-separated list of plain words")
+    greeting = (env.get("ZIMBA_WAKE_GREETING") or "Welcome Sir").strip()
+    if not greeting or len(greeting) > 80 or any(ch in greeting for ch in "\r\n"):
+        raise ConfigError("ZIMBA_WAKE_GREETING must be 1 to 80 characters on one line")
+    gender = (env.get("ZIMBA_VOICE_GENDER") or "male").strip().lower()
+    if gender not in ("male", "female", "any"):
+        raise ConfigError("ZIMBA_VOICE_GENDER must be male, female or any")
 
     return Settings(
         env=(env.get("ZIMBA_ENV") or "development").strip(),
@@ -195,4 +210,13 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         awake_seconds=_get_int(env, "ZIMBA_AWAKE_SECONDS", 30, 5, 600),
         command_seconds=_get_int(env, "ZIMBA_COMMAND_SECONDS", 8, 3, 30),
         wake_confidence=_get_float(env, "ZIMBA_WAKE_CONFIDENCE", 0.6, 0.0, 1.0),
+        clap_count=_get_int(env, "ZIMBA_CLAP_COUNT", 3, 1, 5),
+        wake_greeting=greeting,
+        voice_gender=gender,
+        confirm_level=_get_int(env, "ZIMBA_CONFIRM_FROM_LEVEL", 2, 2, 3),
+        scan_apps=_get_bool(env, "ZIMBA_SCAN_APPS", True),
+        battery_watch=_get_bool(env, "ZIMBA_BATTERY_WATCH", True),
+        battery_threshold=_get_int(env, "ZIMBA_BATTERY_THRESHOLD", 10, 1, 50),
+        battery_poll_seconds=_get_int(env, "ZIMBA_BATTERY_POLL_SECONDS", 30, 5, 3600),
+        shell_timeout_seconds=_get_int(env, "ZIMBA_SHELL_TIMEOUT", 30, 1, 120),
     )

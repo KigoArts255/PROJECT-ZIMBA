@@ -1,5 +1,5 @@
 /* ZIMBA home screen. One-screen HUD: header, the orb alone in the middle, the command dock at the bottom.
-   Served from /static, so the page's Content-Security-Policy applies: no external fonts, no inline styles. */
+   Served from /frontend, so the page's Content-Security-Policy applies: no external fonts, no inline styles. */
 :root {
   --bg: #030814;
   --royal: #2459ff;
@@ -97,6 +97,8 @@ button.pill:hover { border-color: var(--neon); box-shadow: 0 0 14px rgba(74, 168
   border: 1px solid rgba(255, 122, 114, 0.55); border-radius: 14px; background: var(--panel-solid); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55); font-size: 14px; }
 .banner[data-tone="info"] { border-color: var(--line); }
 .banner[data-tone="info"] .banner-dot { background: var(--neon); box-shadow: 0 0 8px var(--neon); }
+.banner[data-tone="warn"] { border-color: rgba(255, 180, 84, 0.65); }
+.banner[data-tone="warn"] .banner-dot { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
 .banner-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); box-shadow: 0 0 8px var(--bad); }
 #banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .banner-close { flex: none; width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 22px; line-height: 1; cursor: pointer; }
@@ -283,6 +285,13 @@ button.pill:hover { border-color: var(--neon); box-shadow: 0 0 14px rgba(74, 168
 .msg.user .who { color: var(--warn); }
 .msg.error .who, .msg.error .body { color: var(--bad); }
 .msg .body { white-space: pre-wrap; font-size: 14px; line-height: 1.6; }
+.docs-list { list-style: none; margin: 0; padding: 0; }
+.doc-item { display: flex; flex-direction: column; gap: 7px; padding: 10px 0; border-top: 1px solid var(--line); }
+.doc-item:first-child { border-top: 0; }
+.doc-title { font-size: 13.5px; line-height: 1.4; }
+.doc-formats { display: flex; flex-wrap: wrap; gap: 6px; }
+.doc-btn { min-height: 30px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--neon); cursor: pointer; font: 500 11.5px var(--mono); letter-spacing: 0.04em; transition: color .2s, border-color .2s, box-shadow .2s; }
+.doc-btn:hover { color: var(--ink); border-color: var(--neon); box-shadow: 0 0 12px rgba(74, 168, 255, 0.3); }
 
 @media (max-width: 520px) {
   .logo { height: 32px; }

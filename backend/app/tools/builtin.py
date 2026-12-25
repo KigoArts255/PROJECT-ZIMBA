@@ -111,15 +111,17 @@ def list_applications(_args: NoArgs, ctx: ToolContext) -> ToolResult:
     names = ctx.apps.names()
     if not names:
         return ToolResult(True, "No applications are registered yet. Add them to data/apps.json.", {"applications": []})
-    return ToolResult(True, "I can open: " + ", ".join(names) + ".", {"applications": names})
+    shown = names[:150]
+    more = f" (and {len(names) - len(shown)} more; say the name to open one)" if len(names) > len(shown) else ""
+    return ToolResult(True, "I can open: " + ", ".join(shown) + more + ".", {"applications": names, "shown": len(shown)})
 
 
 def open_application(args: OpenApplicationArgs, ctx: ToolContext) -> ToolResult:
     try:
         name = ctx.apps.launch(args.name)
     except KeyError:
-        known = ", ".join(ctx.apps.names()) or "none registered"
-        return ToolResult(False, f"I don't have an application called '{args.name}'. Registered: {known}.")
+        known = ", ".join(ctx.apps.names()[:20]) or "none registered"
+        return ToolResult(False, f"I don't have an application called '{args.name}'. Some registered apps: {known}.")
     except OSError as exc:
         return ToolResult(False, f"I couldn't start that application ({exc.__class__.__name__}).")
     return ToolResult(True, f"Opening {name}.", {"application": name})
@@ -222,6 +224,34 @@ def _precheck_path(args: PathArgs, ctx: ToolContext) -> None:
     ctx.paths.resolve(args.path)
 
 
+def _precheck_create_folder(args: PathArgs, ctx: ToolContext) -> None:
+    from app.security.permissions import SecurityError
+
+    path = ctx.paths.resolve(args.path)
+    problem = _name_problem(path, ctx.paths.roots)
+    if problem:
+        raise SecurityError(problem)
+
+
+def _precheck_create_file(args: CreateFileArgs, ctx: ToolContext) -> None:
+    from app.security.permissions import SecurityError
+
+    path = ctx.paths.resolve(args.path)
+    problem = _name_problem(path, ctx.paths.roots)
+    if problem:
+        raise SecurityError(problem)
+    if path.suffix.lower() in BLOCKED_CREATE_SUFFIXES:
+        raise SecurityError(f"For safety I won't create {path.suffix} files.")
+
+
+def _describe_folder(args: PathArgs, ctx: ToolContext) -> str:
+    return f"create the folder {ctx.paths.resolve(args.path)}"
+
+
+def _describe_create_file(args: CreateFileArgs, ctx: ToolContext) -> str:
+    return f"create the file {ctx.paths.resolve(args.path)}"
+
+
 def _describe_delete(args: PathArgs, ctx: ToolContext) -> str:
     return f"Permanently delete the file {ctx.paths.resolve(args.path)}"
 
@@ -278,8 +308,8 @@ def build_tools() -> Dict[str, Tool]:
         Tool("open_application", "Open a registered application by name.", L.LOW, OpenApplicationArgs, open_application),
         Tool("search_files", "Search file and folder names inside the safe folders.", L.READ_ONLY, SearchFilesArgs, search_files),
         Tool("read_file", "Read a text file inside the safe folders.", L.READ_ONLY, ReadFileArgs, read_file),
-        Tool("create_folder", "Create a folder inside the safe folders.", L.MEDIUM, PathArgs, create_folder, _precheck_path),
-        Tool("create_file", "Create a new text file (never overwrites).", L.MEDIUM, CreateFileArgs, create_file, _precheck_path),
+        Tool("create_folder", "Create a folder inside the safe folders (asks first).", L.MEDIUM, PathArgs, create_folder, _precheck_create_folder, _describe_folder),
+        Tool("create_file", "Create a new text file, never overwriting (asks first).", L.MEDIUM, CreateFileArgs, create_file, _precheck_create_file, _describe_create_file),
         Tool("delete_file", "Delete one file inside the safe folders (needs confirmation).", L.HIGH, PathArgs, delete_file, _precheck_path, _describe_delete),
         Tool("set_reminder", "Remind the user after a number of minutes.", L.LOW, SetReminderArgs, set_reminder),
         Tool("remember", "Save a fact the user explicitly asked to be remembered.", L.LOW, RememberArgs, remember),

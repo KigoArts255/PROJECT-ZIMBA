@@ -9,7 +9,7 @@
   <meta name="description" content="ZIMBA, an offline-first voice assistant for your computer">
   <title>ZIMBA</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/styles.css?v=20261210-home">
+  <link rel="stylesheet" href="/frontend/styles.css?v=20261223-docs">
 </head>
 <body>
   <a class="skip" href="#input">Skip to command box</a>
@@ -98,6 +98,10 @@
         <button class="chip" type="button" data-text="Open Notepad">Open Notepad</button>
         <button class="chip" type="button" data-text="Remind me in 10 minutes to stretch">Remind me in 10 minutes</button>
         <button class="chip" type="button" data-text="Find files named report">Find a file</button>
+        <button class="chip" type="button" data-text="Search the web for weather in Dodoma">Search the web</button>
+        <button class="chip" type="button" data-text="Open Bluetooth settings">Open settings</button>
+        <button class="chip" type="button" data-text="List running apps">Running apps</button>
+        <button class="chip" type="button" data-text="Mute">Mute</button>
         <button class="chip" type="button" data-text="What can you do">What can you do</button>
       </div>
     </footer>
@@ -119,9 +123,14 @@
         <p id="transcript-empty" class="drawer-empty">No messages yet. Say or type a command to begin.</p>
         <ol id="transcript" class="transcript"></ol>
       </section>
+      <section aria-labelledby="docs-title">
+        <h3 class="drawer-title" id="docs-title">Documents</h3>
+        <p id="docs-empty" class="drawer-empty">Loading documents...</p>
+        <ul id="docs-list" class="docs-list"></ul>
+      </section>
     </div>
   </aside>
 
-  <script src="/static/app.js?v=20261210-home"></script>
+  <script src="/frontend/app.js?v=20261223-docs"></script>
 </body>
 </html>

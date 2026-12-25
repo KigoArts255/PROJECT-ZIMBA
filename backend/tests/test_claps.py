@@ -49,11 +49,33 @@ class Sound:
         return fired
 
 
+def test_three_claps_fire_by_default():
+    sound = Sound(5)
+    sound.clap(1.0)
+    sound.clap(1.4)
+    sound.clap(1.8)
+    assert sound.run() == 1
+
+
+def test_two_claps_do_not_wake_by_default():
+    sound = Sound(4)
+    sound.clap(1.0)
+    sound.clap(1.4)
+    assert sound.run() == 0
+
+
+def test_four_or_more_claps_in_a_run_are_ignored():
+    sound = Sound(6)
+    for at in (1.0, 1.4, 1.8, 2.2, 2.6):
+        sound.clap(at)
+    assert sound.run() == 0
+
+
 def test_double_clap_fires_once():
     sound = Sound(4)
     sound.clap(1.0)
     sound.clap(1.4)
-    assert sound.run() == 1
+    assert sound.run(ClapDetector(RATE, clap_count=2)) == 1
 
 
 def test_fast_and_slow_double_claps_both_work():
@@ -61,7 +83,7 @@ def test_fast_and_slow_double_claps_both_work():
         sound = Sound(4)
         sound.clap(1.0)
         sound.clap(1.0 + gap)
-        assert sound.run() == 1, gap
+        assert sound.run(ClapDetector(RATE, clap_count=2)) == 1, gap
 
 
 def test_single_clap_does_nothing():
@@ -95,8 +117,8 @@ def test_sensitivity_can_be_raised():
     sound = Sound(4)
     sound.clap(1.0, amp=0.15)
     sound.clap(1.4, amp=0.15)
-    assert sound.run(ClapDetector(RATE, min_level=0.4)) == 0
-    assert sound.run(ClapDetector(RATE, min_level=0.03)) == 1
+    assert sound.run(ClapDetector(RATE, min_level=0.4, clap_count=2)) == 0
+    assert sound.run(ClapDetector(RATE, min_level=0.03, clap_count=2)) == 1
 
 
 def test_speech_like_sound_does_not_trigger():
@@ -116,7 +138,7 @@ def test_can_fire_again_after_the_cooldown():
     sound = Sound(8)
     for at in (1.0, 1.4, 4.0, 4.4):
         sound.clap(at)
-    assert sound.run() == 2
+    assert sound.run(ClapDetector(RATE, clap_count=2)) == 2
 
 
 def test_audio_in_odd_sized_chunks_gives_the_same_answer():
@@ -124,6 +146,6 @@ def test_audio_in_odd_sized_chunks_gives_the_same_answer():
     sound.clap(1.0)
     sound.clap(1.4)
     pcm = to_pcm(sound.samples)
-    detector = ClapDetector(RATE)
+    detector = ClapDetector(RATE, clap_count=2)
     fired = sum(1 for i in range(0, len(pcm), 250) if detector.feed(pcm[i:i + 250]))
     assert fired == 1

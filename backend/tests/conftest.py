@@ -19,6 +19,9 @@ def env(tmp_path):
         "ZIMBA_SAFE_DIRS": str(tmp_path / "safe"),
         "ZIMBA_API_TOKEN": TOKEN,
         "ZIMBA_RATE_LIMIT": "1000",
+        "ZIMBA_VOICE": "off",
+        "ZIMBA_SCAN_APPS": "off",
+        "ZIMBA_BATTERY_WATCH": "off",
     }
 
 

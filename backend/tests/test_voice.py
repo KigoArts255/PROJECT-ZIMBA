@@ -105,16 +105,17 @@ def voice(settings):
     return h
 
 
-def test_double_clap_wakes_and_greets(voice):
-    sound = Sound(4)
+def test_three_claps_wake_and_greet(voice):
+    sound = Sound(5)
     sound.clap(1.0)
     sound.clap(1.4)
+    sound.clap(1.8)
     pcm = to_pcm(sound.samples)
     for i in range(0, len(pcm), 640):
         voice.mic.on_audio(pcm[i:i + 640])
     assert voice.service.awake
     assert [e["source"] for e in voice.events("wake")] == ["claps"]
-    assert voice.host.said() == ["Yes?"]
+    assert voice.host.said() == ["Welcome Sir"]
     assert voice.host.modes()[-1] == "command"
     assert voice.opened == [1]  # no page was open, so one was launched
 
@@ -256,6 +257,54 @@ def test_status_reports_state(voice):
     status = voice.service.status()
     assert status["enabled"] and status["clap"] and status["speech"] and status["listening"]
     assert "zimba" in status["wake_words"]
+    assert status["muted"] is False and status["clap_count"] == 3 and status["voice_gender"] == "male"
+
+
+def test_mute_stops_spoken_replies_but_wake_still_listens(voice):
+    voice.service.set_muted(True)
+    assert [e["muted"] for e in voice.events("muted")] == [True]
+    voice.service.say("hello", True)
+    assert voice.host.said() == []
+
+    voice.host_says(type="wake", source="voice", rest="")
+    assert voice.service.awake
+    assert voice.host.said() == []  # no "Welcome Sir" while muted
+    assert voice.host.modes()[-1] == "command"
+    assert voice.service._deadline is not None
+
+    voice.service.set_muted(False)
+    voice.service.say("hello again", True)
+    assert voice.host.said() == ["hello again"]
+
+
+def test_muting_interrupts_current_speech_and_returns_to_wake(voice):
+    voice.service.wake("button")
+    voice.service.say("Long reply", True)
+    voice.host_says(type="speech_start")
+    assert voice.host.said() == ["Welcome Sir", "Long reply"]
+    voice.service.set_muted(True)
+    assert ("stop",) in voice.host.calls
+    assert voice.service.speaking is False
+    assert voice.host.modes()[-1] == "command"
+    voice.service.set_muted(False)
+    voice.host_says(type="speech_start")
+    voice.service.set_muted(True)  # muted while asleep restores wake mode
+    assert voice.host.modes()[-1] == "command"
+
+
+def test_hearing_words_stream_only_while_awake_and_not_speaking(voice):
+    voice.host_says(type="hearing", text="open note")
+    assert voice.events("hearing") == []
+
+    voice.host_says(type="wake", source="voice", rest="")
+    voice.host_says(type="speech_done")
+    voice.host_says(type="hearing", text="open note")
+    voice.host_says(type="hearing", text="open notepad")
+    assert [e["text"] for e in voice.events("hearing")] == ["open note", "open notepad"]
+
+    voice.host_says(type="speech_start")
+    voice.host_says(type="hearing", text="ignored while speaking")
+    assert [e["text"] for e in voice.events("hearing")] == ["open note", "open notepad"]
 
 
 def test_worker_thread_processes_events(settings):
@@ -374,6 +423,18 @@ def test_status_and_events_over_http(voice_client):
     body = client.get("/api/voice/events?after=0&wait=0", headers=HEADERS).json()
     assert [e["type"] for e in body["events"] if e["type"] == "wake"] == ["wake"]
     assert h.service.awake
+
+
+def test_mute_endpoint_over_http(voice_client):
+    client, h = voice_client
+    r = client.post("/api/voice/muted", headers=HEADERS, json={"muted": True})
+    assert r.status_code == 200 and r.json() == {"ok": True, "muted": True}
+    assert h.service.muted is True
+    assert client.get("/api/voice/status", headers=HEADERS).json()["muted"] is True
+    events = client.get("/api/voice/events?after=0&wait=0", headers=HEADERS).json()["events"]
+    assert any(e["type"] == "muted" and e["muted"] is True for e in events)
+    client.post("/api/voice/muted", headers=HEADERS, json={"muted": False})
+    assert h.service.muted is False
 
 
 def test_say_stop_sleep_and_privacy_over_http(voice_client):

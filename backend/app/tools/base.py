@@ -37,6 +37,9 @@ class ToolContext:
     store: Store
     apps: AppRegistry
     clock: Callable[[], float] = time.time
+    # Attached after the API wires the optional services; tools check for None.
+    voice: Optional[Any] = None
+    battery: Optional[Any] = None
 
 
 @dataclass(frozen=True)

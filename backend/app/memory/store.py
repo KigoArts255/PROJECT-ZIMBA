@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     status TEXT NOT NULL,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    start_at REAL NOT NULL,
+    duration_minutes INTEGER NOT NULL DEFAULT 60,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_start ON calendar_events(start_at);
 """
 
 
@@ -127,6 +135,31 @@ class Store:
                 conn.execute("ROLLBACK")
                 raise
         return [{"id": r["id"], "message": r["message"], "due_at": r["due_at"]} for r in rows]
+
+    def scheduled_reminders(self, limit: int = 50) -> List[Dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, message, due_at, delivered FROM reminders ORDER BY due_at ASC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # calendar ------------------------------------------------------------
+    def add_event(self, title: str, start_at: float, duration_minutes: int = 60) -> int:
+        with self._conn() as conn:
+            return conn.execute(
+                "INSERT INTO calendar_events(title, start_at, duration_minutes, created_at) VALUES (?, ?, ?, ?)",
+                (title, float(start_at), int(duration_minutes), time.time()),
+            ).lastrowid
+
+    def list_events(self, start_at: float, end_at: float, limit: int = 20) -> List[Dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, title, start_at, duration_minutes FROM calendar_events "
+                "WHERE start_at >= ? AND start_at <= ? ORDER BY start_at ASC LIMIT ?",
+                (float(start_at), float(end_at), max(1, limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # audit ---------------------------------------------------------------
     def add_audit(self, event: str, tool: str, level: Optional[int], status: str, payload: str) -> None:

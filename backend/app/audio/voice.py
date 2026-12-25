@@ -1,4 +1,4 @@
-"""The always-ready voice layer: wake by double clap or by saying "Zimba", then listen, then sleep.
+"""The always-ready voice layer: wake by clapping or by saying "Zimba", then listen, then sleep.
 
 Everything runs offline. Claps are detected from raw microphone audio. Speech recognition and spoken
 replies use the speech engine built into Windows, through scripts/speech_host.ps1.
@@ -40,7 +40,9 @@ class VoiceService:
         self._host_factory = host_factory
         self._mic_factory = mic_factory
         self._open_ui = open_ui or (lambda: None)
-        self.detector = ClapDetector(SAMPLE_RATE, min_level=settings.clap_min_level)
+        self.detector = ClapDetector(
+            SAMPLE_RATE, min_level=settings.clap_min_level, clap_count=settings.clap_count
+        )
         self._strip = re.compile(
             r"^(?:(?:hey|ok|okay)\s+)?(?:" + "|".join(re.escape(w) for w in settings.wake_words) + r")\b[\s,.:;!-]*",
             re.IGNORECASE,
@@ -50,6 +52,7 @@ class VoiceService:
         self.listening = True          # the privacy switch: off means the microphone is closed
         self.awake = False
         self.speaking = False
+        self.muted = False             # mute stops spoken replies; listening still works
         self.clap_ok = False
         self.speech_ok = False
         self.errors: list = []
@@ -128,6 +131,9 @@ class VoiceService:
     def set_listening(self, on: bool) -> None:
         self.submit("listening", bool(on))
 
+    def set_muted(self, muted: bool) -> None:
+        self.submit("muted", bool(muted))
+
     # ---- worker --------------------------------------------------------------------------------
     def _run(self) -> None:
         while not self._closing:
@@ -170,14 +176,20 @@ class VoiceService:
         if rest.strip():
             self._on_heard_text(rest)
             return
-        if self.speech_ok and self.host:
+        if self.speech_ok and self.host and not self.muted:
             self._listen_after_speech = True
             self.host.set_mode("command")
-            self.host.say("Yes?")
+            self.host.say(self.settings.wake_greeting or "Welcome Sir")
+        elif self.speech_ok and self.host:
+            # Muted: no spoken greeting, but still listen for the command.
+            self.host.set_mode("command" if self.listening else "off")
+            self._deadline = now + self.settings.command_seconds
         else:
             self._deadline = now + self.settings.command_seconds  # the page listens instead
 
     def _on_say(self, text: str, listen_after: bool) -> None:
+        if self.muted:
+            return
         if not (self.speech_ok and self.host and text.strip()):
             return
         self._listen_after_speech = bool(listen_after and self.awake and self.listening)
@@ -215,6 +227,15 @@ class VoiceService:
             self._deadline = None
         self.hub.publish("listening", on=on)
 
+    def _on_muted(self, muted: bool) -> None:
+        self.muted = bool(muted)
+        if self.muted and self.host and self.speaking:
+            self.host.stop_speaking()
+            self.speaking = False
+            if self.listening:
+                self.host.set_mode("command" if self.awake else "wake")
+        self.hub.publish("muted", muted=self.muted)
+
     def _go_to_sleep(self, reason: str) -> None:
         was_awake = self.awake
         self.awake = False
@@ -244,6 +265,10 @@ class VoiceService:
             self.hub.publish("ready", speech=True, clap=self.clap_ok)
         elif kind == "wake":
             self._on_wake("voice", str(event.get("rest") or ""))
+        elif kind == "hearing":
+            text = str(event.get("text") or "").strip()
+            if text and self.awake and self.listening and not self.speaking:
+                self.hub.publish("hearing", text=text)
         elif kind == "heard":
             if self.awake and self._deadline is not None:
                 self._on_heard_text(str(event.get("text") or ""))
@@ -292,7 +317,10 @@ class VoiceService:
             "listening": self.listening,
             "awake": self.awake,
             "speaking": self.speaking,
+            "muted": self.muted,
             "wake_words": list(self.settings.wake_words),
+            "clap_count": self.settings.clap_count,
+            "voice_gender": self.settings.voice_gender,
             "errors": list(self.errors),
             "since": self.hub.replay_from(),
         }
@@ -304,7 +332,8 @@ def build_voice_service(settings: Settings, hub: EventHub) -> VoiceService:
 
     def host_factory(on_event):
         return SpeechHost(
-            PROJECT_DIR / "scripts" / "speech_host.ps1", on_event, settings.wake_words, settings.wake_confidence
+            PROJECT_DIR / "scripts" / "speech_host.ps1", on_event, settings.wake_words,
+            settings.wake_confidence, voice_gender=settings.voice_gender,
         )
 
     def mic_factory(on_audio):

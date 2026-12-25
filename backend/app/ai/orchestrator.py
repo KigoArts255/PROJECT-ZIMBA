@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -10,11 +11,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from app.ai.base import AIProvider, AIProviderError
 from app.config import Settings
 from app.memory.store import Store
+from app.security.permissions import PermissionLevel, SecurityError
 from app.tools.manager import Outcome, ToolManager
 
 logger = logging.getLogger("zimba.orchestrator")
 
 MAX_TOOL_TEXT = 6000
+CONFIRM_WORDS = {"so"}
+CANCEL_WORDS = {"cancel", "cancel that", "cancel it", "no", "no thanks", "never mind", "nevermind", "forget it"}
+LEVEL_3_VOICE_REFUSAL = (
+    "That action is permission level 3, so I can't approve it by voice. "
+    "Click Confirm on the page instead."
+)
 
 SYSTEM_PROMPT = """You are ZIMBA, a personal assistant that controls the user's computer only through the tools listed below.
 
@@ -124,6 +132,9 @@ class Orchestrator:
             raise ConversationNotFound(conversation_id)
 
         self.store.add_message(conv, "user", text)
+        intercepted = self._try_voice_confirmation(text, conv)
+        if intercepted is not None:
+            return intercepted
         messages: List[Dict[str, str]] = [{"role": "system", "content": self._system_prompt()}]
         messages += self.store.get_messages(conv, self.HISTORY_LIMIT)
 
@@ -153,11 +164,17 @@ class Orchestrator:
             events.append(outcome.as_dict())
             last_message = outcome.message
             if outcome.status == "confirmation_required":
-                reply = f"I need your confirmation: {outcome.message}."
+                if outcome.voice_confirm:
+                    reply = f"{outcome.message} Say or type 'so', or click Confirm."
+                else:
+                    reply = f"{outcome.message} This is a level 3 action, so click Confirm on the page to allow it."
                 confirmation = {
                     "token": outcome.confirmation_token,
+                    "tool": outcome.tool,
                     "description": outcome.message,
                     "expires_in": outcome.expires_in,
+                    "level": outcome.level,
+                    "voice_confirm": bool(outcome.voice_confirm),
                 }
                 finished = True
                 break
@@ -172,6 +189,39 @@ class Orchestrator:
             )
         self.store.add_message(conv, "assistant", reply)
         return ChatResult(conv, reply, events, confirmation)
+
+    def _try_voice_confirmation(self, text: str, conv: int) -> Optional[ChatResult]:
+        """Let the user approve a level-2 action by replying "so" (or cancel by voice).
+
+        Level-3 actions always need the page Confirm button and are never executed here.
+        """
+        word = re.sub(r"[.!?,;:]+", "", " ".join(str(text or "").strip().lower().split())).strip()
+        if word not in CONFIRM_WORDS and word not in CANCEL_WORDS:
+            return None
+        pending = self.manager.confirmations.latest()
+        if pending is None:
+            return None
+        if word in CONFIRM_WORDS:
+            if not pending.voice_confirm:
+                reply = LEVEL_3_VOICE_REFUSAL
+                self.store.add_message(conv, "assistant", reply)
+                return ChatResult(conv, reply, [])
+            try:
+                outcome = self.manager.confirm(pending.token, True)
+            except SecurityError as exc:
+                reply = str(exc)
+                self.store.add_message(conv, "assistant", reply)
+                return ChatResult(conv, reply, [])
+            self.store.add_message(conv, "assistant", outcome.message)
+            return ChatResult(conv, outcome.message, [outcome.as_dict()])
+        try:
+            outcome = self.manager.confirm(pending.token, False)
+        except SecurityError as exc:
+            reply = str(exc)
+            self.store.add_message(conv, "assistant", reply)
+            return ChatResult(conv, reply, [])
+        self.store.add_message(conv, "assistant", outcome.message)
+        return ChatResult(conv, outcome.message, [outcome.as_dict()])
 
     def confirm(self, token: str, approve: bool, conversation_id: Optional[int] = None) -> Outcome:
         outcome = self.manager.confirm(token, approve)  # SecurityError propagates to the API layer

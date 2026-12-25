@@ -105,3 +105,58 @@ L3: delete_file (single files only, needs confirmation token via /api/confirm)
   label and caption. Change states there, not in event handlers.
 - Level 3 confirmations are a card under the caption; the drawer holds ledger and history.
 - Browser-tested against a stand-in server (48 checks). Real Windows mic and SAPI are still unverified.
+
+
+## Update 23 Dec 2026: Reinvention (PDF pages 11-15 + 3 images)
+
+Full details and requirement mapping are in `docs/CHANGES.md`; the e-GA-format SRS is `docs/ZIMBA_SRS.md`.
+Summary for continuing work:
+
+- **Start:** double-click `start.bat` (runs `scripts/start.ps1`: setup on first run, starts the
+  server, opens the page). `scripts/run.ps1` still runs the server only (used by autostart).
+- **Wake:** 3 claps by default (`clap_count`, `ClapDetector(clap_count=...)`, calibrate.py updated)
+  or the wake word; greeting is `settings.wake_greeting` = "Welcome Sir". Male SAPI voice is
+  preferred (`ZIMBA_VOICE_GENDER`, `-VoiceGender` in speech_host.ps1; browser fallback prefers
+  male local names).
+- **Mute:** `VoiceService.muted`, `"muted"` queue command, `POST /api/voice/muted`, tool
+  `set_voice_muted` (mute/unmute words in rules.py). Say/unmute; listening still works when muted.
+- **Hearing stream:** speech_host.ps1 emits `{"type":"hearing","text":...}` for intermediate
+  recognitions; VoiceService publishes `hearing` only while awake and not speaking; the page
+  writes streamed words into the command box and leaves the final `heard` text there for
+  correction (no auto-send).
+- **Confirmations:** `PendingAction.level` + `.voice_confirm` (`voice_confirm = level < 3`).
+  The manager asks for level >= `confirm_level` (default 2) or level 3, phrased "Sir, can I ...?".
+  Orchestrator intercepts `"so"` (level 2 only, latest pending) and cancel words before the
+  provider. Level 3 `"so"` returns `LEVEL_3_VOICE_REFUSAL` and keeps the token pending.
+  Confirmation payload includes `tool`; the page resolves a card when chat `tool_events` carry
+  the same tool. `create_folder`/`create_file` prechecks now reject bad names / blocked suffixes
+  before a confirmation is requested.
+- **New tools** (`app/tools/registry.py`): web.py (`web_search` DuckDuckGo Lite, `web_fetch`,
+  SSRF guard blocks non-global IPs on every hop), windows.py (`open_windows_setting` allowlist,
+  `open_website` http/https only, rejects scheme-like input and bad ports), files.py
+  (`list_directory` L0; `move_path`/`copy_path`/`rename_path`/`organize_folder` L2, no overwrite,
+  no symlinks, blocked extensions), processes.py (`list_running_apps` L0; `close_application` L2,
+  protected Windows processes and ZIMBA itself refused), calendar.py (local events in SQLite via
+  `store.add_event`/`list_events`), email.py (`draft_email` opens mailto draft, never sends),
+  shell.py (`run_shell` L3, fixed exe argv, `shell=False`, timeout + `_kill_tree`),
+  control.py (`set_voice_muted`). `apps.py` scans Windows defaults, Start Menu/Desktop `.lnk`
+  and Uninstall registry DisplayIcon, with aliases/prefix matching (`ZIMBA_SCAN_APPS`).
+- **Battery:** `app/services/battery.py` `BatteryWatcher` (injectable sensor, one `battery` event
+  per low cycle below 10%, resets when charging/above threshold, `spoken` flag, keeps active
+  reminder message in `latest`). `GET /api/battery`. Frontend shows banner + message + speaks if
+  backend did not.
+- **Rules:** HELP_REPLY rewritten; intents for mute, web search, Windows settings, shell,
+  running/close apps, list/move/copy/rename/organize files, calendar add/list (date/time parsing),
+  draft email, open website. `""` -> "Welcome Sir".
+- **Tests:** 301 collected, 297 pass, 4 skipped (`cd backend && ..\.venv\Scripts\python.exe -m pytest`).
+  New files: test_web, test_shell, test_windows_tools, test_files_tools, test_processes,
+  test_calendar, test_battery; extended test_ai, test_api, test_voice, test_tools, test_claps.
+- **Bugs fixed during tests:** `_destination_problem` in files.py had the folder-into-itself check
+  reversed (`source in destination.parents`); `normalise_web_url` accepted `javascript:` after
+  prefixing `https://` and did not validate ports; `/api/battery` dropped the active reminder
+  message on later polls.
+- **Not yet verified:** real Windows microphone + SAPI male voice, real `hearing` streaming from
+  SAPI, real battery sensor, real app scanning on a full desktop, real PowerShell/cmd execution
+  through the UI, and the updated page in a real browser. Tests mock all OS/network calls.
+- **Out of scope:** PDF pages 1-10 are corrections for a separate giveaway website (Mumangi /
+  Kingdom), not part of ZIMBA.

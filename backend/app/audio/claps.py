@@ -1,8 +1,9 @@
-"""Double-clap detection on raw microphone audio. Pure Python, no model, works fully offline.
+"""Clap detection on raw microphone audio. Pure Python, no model, works fully offline.
 
 A clap is a sudden, loud burst that dies away quickly. Speech, music and humming rise gradually or
-keep going, so they are rejected. Two claps close together count as a double clap, and any run of
-three or more (applause, drumming, typing) is ignored until things go quiet again.
+keep going, so they are rejected. A run of `clap_count` claps close together (three by default)
+counts as the wake signal, and a longer run (applause, drumming, typing) is ignored until things
+go quiet again.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from collections import deque
 
 
 class ClapDetector:
-    """Feed 16-bit little-endian mono PCM with feed(); it returns True when a double clap is heard."""
+    """Feed 16-bit little-endian mono PCM with feed(); it returns True when the clap signal is heard."""
 
     def __init__(
         self,
@@ -27,9 +28,11 @@ class ClapDetector:
         decay: float = 0.4,
         cooldown: float = 1.5,
         frame_ms: int = 20,
+        clap_count: int = 3,
     ) -> None:
         self.frame_len = max(1, sample_rate * frame_ms // 1000)
         per_second = 1000.0 / frame_ms
+        self._clap_count = max(1, int(clap_count))
         self._min_level = min_level
         self._ratio = ratio
         self._min_gap = max(1, round(min_gap * per_second))
@@ -97,7 +100,11 @@ class ClapDetector:
             self._pending = (t, level)
         self._history.append(level)
 
-        if len(self._onsets) == 2 and self._pending is None and t - self._onsets[1] >= self._settle:
+        if (
+            len(self._onsets) == self._clap_count
+            and self._pending is None
+            and t - self._onsets[-1] >= self._settle
+        ):
             self._onsets = []
             self._blocked_until = t + self._cooldown
             return True
@@ -111,6 +118,6 @@ class ClapDetector:
         if self._onsets and start - self._onsets[-1] > self._max_gap:
             self._onsets = []
         self._onsets.append(start)
-        if len(self._onsets) > 2:  # three or more in a row is applause or noise, not a signal
+        if len(self._onsets) > self._clap_count:  # too many in a row is applause or noise, not a signal
             self._onsets = []
             self._spoiled_until = start + self._max_gap

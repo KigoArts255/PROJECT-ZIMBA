@@ -2,11 +2,12 @@
 # built into Windows (SAPI). Nothing is sent over the internet and no model needs downloading.
 #
 # Started and stopped by the ZIMBA backend. Protocol:
-#   stdout: one JSON object per line   {"type":"ready"|"wake"|"heard"|"speech_start"|"speech_done"|"error", ...}
+#   stdout: one JSON object per line   {"type":"ready"|"wake"|"heard"|"hearing"|"speech_start"|"speech_done"|"error", ...}
 #   stdin : one command per line       MODE wake | MODE command | MODE barge | MODE off | SAY <base64 utf-8 text> | STOP | QUIT
 param(
     [string]$WakeWords = "zimba,zimbah,zeemba,simba,zumba",
-    [double]$WakeConfidence = 0.6
+    [double]$WakeConfidence = 0.6,
+    [string]$VoiceGender = "male"
 )
 $ErrorActionPreference = "Stop"
 
@@ -34,6 +35,20 @@ try {
     $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
     $synth.SetOutputToDefaultAudioDevice()
 
+    # Prefer a male voice when one is installed (ZIMBA_VOICE_GENDER = male | female | any).
+    $wanted = ("" + $VoiceGender).Trim().ToLower()
+    try {
+        $voices = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled })
+        $pick = $null
+        if ($wanted -eq "female") {
+            $pick = $voices | Where-Object { ("" + $_.VoiceInfo.Gender).ToLower() -eq "female" } | Select-Object -First 1
+        } elseif ($wanted -eq "male" -or $wanted -eq "any") {
+            $pick = $voices | Where-Object { ("" + $_.VoiceInfo.Gender).ToLower() -eq "male" } | Select-Object -First 1
+        }
+        if ($null -eq $pick) { $pick = $voices | Select-Object -First 1 }
+        if ($null -ne $pick) { $synth.SelectVoice($pick.VoiceInfo.Name) }
+    } catch { }
+
     $words = @($WakeWords.Split(",") | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
     $choices = [System.Speech.Recognition.Choices]::new([string[]]$words)
     $builder = New-Object System.Speech.Recognition.GrammarBuilder
@@ -47,6 +62,7 @@ try {
     $engine.LoadGrammar($dictation)
 
     Register-ObjectEvent -InputObject $engine -EventName SpeechRecognized -SourceIdentifier "zimba.rec" | Out-Null
+    Register-ObjectEvent -InputObject $engine -EventName SpeechHypothesized -SourceIdentifier "zimba.hyp" | Out-Null
     Register-ObjectEvent -InputObject $synth -EventName SpeakCompleted -SourceIdentifier "zimba.spoke" | Out-Null
     $engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
 } catch {
@@ -123,6 +139,19 @@ function Handle-Recognized($e) {
     }
 }
 
+function Handle-Hypothesized($e) {
+    # Stream partial words to the page while listening, so the user can see and
+    # correct what was recognized before it is sent.
+    if ([DateTime]::UtcNow -lt $script:ignoreUntil) { return }
+    if ($script:mode -ne "command" -or $script:speaking) { return }
+    try {
+        $text = ("" + $e.Result.Text).Trim()
+        if (-not $text) { return }
+        $confidence = [math]::Round([double]$e.Result.Confidence, 2)
+        Emit @{ type = "hearing"; text = $text; confidence = $confidence }
+    } catch { }
+}
+
 function Handle-SpeakCompleted($e) {
     if (-not $script:speaking) { return }
     if ($null -ne $script:activePrompt -and $e.Prompt -ne $script:activePrompt) { return }  # an older, cancelled prompt
@@ -176,6 +205,7 @@ try {
         foreach ($ev in @(Get-Event)) {
             try {
                 if ($ev.SourceIdentifier -eq "zimba.rec") { Handle-Recognized $ev.SourceEventArgs }
+                elseif ($ev.SourceIdentifier -eq "zimba.hyp") { Handle-Hypothesized $ev.SourceEventArgs }
                 elseif ($ev.SourceIdentifier -eq "zimba.spoke") { Handle-SpeakCompleted $ev.SourceEventArgs }
             } catch {
                 Emit @{ type = "error"; where = "event"; message = $_.Exception.Message }

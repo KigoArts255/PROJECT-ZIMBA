@@ -7,6 +7,15 @@ def run(manager, tool_name, **args):
     return manager.execute(tool_name, args)
 
 
+def run_ok(manager, tool_name, **args):
+    """Run a tool, approving the level-2 confirmation it asks for."""
+    out = run(manager, tool_name, **args)
+    if out.status == "confirmation_required":
+        assert out.voice_confirm is True
+        out = manager.confirm(out.confirmation_token, True)
+    return out
+
+
 def test_time_and_system(manager):
     assert run(manager, "get_time").status == "ok"
     out = run(manager, "get_system_information")
@@ -32,13 +41,42 @@ def test_open_application_oserror_is_reported(app, manager):
 
 
 def test_list_applications_hides_missing(manager):
-    assert run(manager, "list_applications").data["applications"] == ["notepad"]
+    names = run(manager, "list_applications").data["applications"]
+    assert "notepad" in names and "ghost" not in names
+
+
+def test_app_registry_scans_trusted_shortcuts_and_skips_noise(tmp_path, monkeypatch):
+    from app.tools import apps as apps_mod
+
+    start = tmp_path / "Start Menu"
+    start.mkdir()
+    (start / "My Notes.lnk").write_text("shortcut")
+    (start / "Paint Pro (64-bit).lnk").write_text("shortcut")
+    (start / "Uninstall Helper.lnk").write_text("x")
+    (start / "Startup").mkdir()
+    (start / "Startup" / "Boot Thing.lnk").write_text("x")
+    monkeypatch.setattr(apps_mod, "_registry_apps", lambda: {"registry app": r"C:\Program Files\App\app.exe"})
+    registry = apps_mod.AppRegistry(tmp_path / "data", launcher=lambda p: None, scan=True, scan_dirs=[start])
+    names = registry.names()
+    assert "my notes" in names and "registry app" in names
+    assert "uninstall helper" not in names and "boot thing" not in names
+    assert registry.resolve_name("My Notes") == "my notes"
+    assert registry.resolve_name("paint pro") == "paint pro (64-bit)"  # unique prefix match
+    assert str(start / "My Notes.lnk") == registry._apps["my notes"]
+
+
+def test_scan_off_leaves_config_apps_only(app, settings):
+    from app.tools.apps import AppRegistry
+
+    reg = AppRegistry(settings.data_dir, launcher=lambda p: None, scan=False)
+    assert reg.resolve_name("notepad") == "notepad"  # from apps.json in the test fixture
+    assert reg.resolve_name("my notes") is None
 
 
 def test_create_read_search_delete_flow(manager, safe):
-    assert run(manager, "create_folder", path="docs").status == "ok"
-    assert run(manager, "create_file", path="docs/report.txt", content="hello world").status == "ok"
-    again = run(manager, "create_file", path="docs/report.txt", content="overwrite")
+    assert run_ok(manager, "create_folder", path="docs").status == "ok"
+    assert run_ok(manager, "create_file", path="docs/report.txt", content="hello world").status == "ok"
+    again = run_ok(manager, "create_file", path="docs/report.txt", content="overwrite")
     assert again.status == "failed"
     assert (safe / "docs" / "report.txt").read_text() == "hello world"
     read = run(manager, "read_file", path="docs/report.txt")
@@ -58,7 +96,8 @@ def test_read_file_limits(manager, safe):
 
 
 def test_blocked_extensions_and_outside_paths(manager, safe, tmp_path):
-    assert run(manager, "create_file", path="x.ps1", content="Remove-Item").status == "failed"
+    blocked = run(manager, "create_file", path="x.ps1", content="Remove-Item")
+    assert blocked.status in ("failed", "denied") and blocked.confirmation_token is None
     assert not (safe / "x.ps1").exists()
     for tool in ("create_file", "create_folder", "read_file", "delete_file"):
         out = run(manager, tool, path="../escape")
@@ -68,7 +107,8 @@ def test_blocked_extensions_and_outside_paths(manager, safe, tmp_path):
 
 def test_script_and_shortcut_types_cannot_be_created_but_js_is_readable(manager, safe):
     for ext in (".js", ".hta", ".wsf", ".vbe", ".jse", ".url", ".scf", ".pif", ".HTA"):
-        assert run(manager, "create_file", path=f"x{ext}", content="x").status == "failed", ext
+        out = run(manager, "create_file", path=f"x{ext}", content="x")
+        assert out.status in ("failed", "denied") and out.confirmation_token is None, ext
     assert list(safe.iterdir()) == []
     (safe / "app.js").write_text("console.log(1)")
     assert run(manager, "read_file", path="app.js").status == "ok"
@@ -76,11 +116,12 @@ def test_script_and_shortcut_types_cannot_be_created_but_js_is_readable(manager,
 
 def test_windows_name_tricks_are_rejected(manager, safe):
     for bad in ("evil.exe.", "evil.exe ", "evil.ps1.", "a.txt:evil.exe", "sub./x.txt", "dir:stream/x.txt"):
-        assert run(manager, "create_file", path=bad, content="x").status == "failed", bad
-    assert run(manager, "create_folder", path="bad.").status == "failed"
-    assert run(manager, "create_folder", path="bad:name").status == "failed"
+        out = run(manager, "create_file", path=bad, content="x")
+        assert out.status in ("failed", "denied") and out.confirmation_token is None, bad
+    assert run(manager, "create_folder", path="bad.").status in ("failed", "denied")
+    assert run(manager, "create_folder", path="bad:name").status in ("failed", "denied")
     assert list(safe.iterdir()) == []
-    assert run(manager, "create_file", path="notes/ok.txt", content="fine").status == "ok"
+    assert run_ok(manager, "create_file", path="notes/ok.txt", content="fine").status == "ok"
 
 
 def test_search_does_not_leave_safe_dir(manager, safe):

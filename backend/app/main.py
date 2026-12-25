@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -24,10 +26,24 @@ from app.logging_setup import setup_logging, teardown_logging
 from app.memory.store import Store
 from app.security.audit import AuditLogger
 from app.security.permissions import SecurityError
+from app.services.battery import BatteryWatcher
 from app.tools.apps import AppRegistry
 from app.tools.manager import ToolManager
 
 FRONTEND_DIR = PROJECT_DIR / "frontend"
+DOCS_DIR = PROJECT_DIR / "docs"
+# Only these documents and formats can be downloaded through the API. The request path is
+# matched against this allowlist, so no other file under docs/ is ever reachable.
+DOCUMENTS = {
+    "ZIMBA_SRS": "ZIMBA System Requirement Specifications",
+    "CHANGES": "ZIMBA Reinvention — Change Log",
+}
+DOC_FORMATS = (
+    ("pdf", "application/pdf"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("md", "text/markdown; charset=utf-8"),
+)
+DOC_NAME_RE = re.compile(r"^([A-Za-z0-9_]+)\.(md|pdf|docx)$")
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -51,6 +67,10 @@ class ListeningRequest(BaseModel):
     on: bool
 
 
+class MutedRequest(BaseModel):
+    muted: bool
+
+
 class ConfirmRequest(BaseModel):
     token: str = Field(min_length=1, max_length=128)
     approve: bool
@@ -70,7 +90,7 @@ def create_app(
 
     store = Store(settings.database_path)
     audit = AuditLogger(store)
-    apps = AppRegistry(settings.data_dir, launcher=app_launcher)
+    apps = AppRegistry(settings.data_dir, launcher=app_launcher, scan=settings.scan_apps)
     manager = ToolManager(settings, store, audit, apps)
     ai = provider or build_provider(settings)
     orchestrator = Orchestrator(settings, ai, manager, store)
@@ -78,12 +98,20 @@ def create_app(
     hub = voice.hub if voice else EventHub()
     if voice is None and settings.voice_mode == "on":
         voice = build_voice_service(settings, hub)
+    if voice:
+        manager.attach_voice(voice)
+    battery = BatteryWatcher(settings, hub, voice=voice)
+    manager.attach_battery(battery)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if voice:
             voice.start()
+        if settings.battery_watch:
+            battery.start()
         yield
+        if settings.battery_watch:
+            battery.stop()
         if voice:
             voice.stop()
         teardown_logging()
@@ -96,7 +124,7 @@ def create_app(
     @app.middleware("http")
     async def prevent_stale_frontend_cache(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if request.url.path == "/" or request.url.path.startswith("/frontend/"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
@@ -108,6 +136,7 @@ def create_app(
     app.state.manager = manager
     app.state.orchestrator = orchestrator
     app.state.voice = voice
+    app.state.battery = battery
 
     def require_token(x_zimba_token: Optional[str] = Header(default=None)) -> None:
         if not x_zimba_token or not hmac.compare_digest(x_zimba_token, settings.api_token):
@@ -175,7 +204,9 @@ def create_app(
         hub.touch()
         if not voice:
             return {"enabled": False, "clap": False, "speech": False, "listening": False, "awake": False,
-                    "speaking": False, "wake_words": list(settings.wake_words), "errors": [], "since": 0}
+                    "speaking": False, "muted": False, "wake_words": list(settings.wake_words),
+                    "clap_count": settings.clap_count, "voice_gender": settings.voice_gender,
+                    "errors": [], "since": hub.replay_from()}
         return voice.status()
 
     @app.get("/api/voice/events", dependencies=auth)
@@ -220,8 +251,68 @@ def create_app(
         need_voice().set_listening(body.on)
         return {"ok": True, "listening": body.on}
 
+    @app.post("/api/voice/muted", dependencies=auth)
+    def voice_muted(body: MutedRequest, request: Request):
+        limit(request)
+        need_voice().set_muted(body.muted)
+        return {"ok": True, "muted": body.muted}
+
+    @app.get("/api/battery", dependencies=auth)
+    def battery_status():
+        return battery.latest
+
+    # ---- downloadable project documents (SRS and change log) ------------------------------------
+    def _doc_file(name: str, fmt: str) -> Optional[Path]:
+        if name not in DOCUMENTS:
+            return None
+        allowed = dict(DOC_FORMATS)
+        if fmt not in allowed:
+            return None
+        candidate = DOCS_DIR / f"{name}.{fmt}"
+        try:
+            candidate.resolve().relative_to(DOCS_DIR.resolve())
+        except (OSError, ValueError):
+            return None
+        return candidate if candidate.is_file() else None
+
+    @app.get("/api/docs", dependencies=auth)
+    def list_docs():
+        documents = []
+        for name, title in DOCUMENTS.items():
+            formats = []
+            for fmt, media_type in DOC_FORMATS:
+                path = _doc_file(name, fmt)
+                if path:
+                    formats.append({
+                        "format": fmt,
+                        "filename": path.name,
+                        "media_type": media_type,
+                        "size": path.stat().st_size,
+                        "url": f"/api/docs/{path.name}",
+                    })
+            if formats:
+                documents.append({"name": name, "title": title, "formats": formats})
+        return {"documents": documents}
+
+    @app.get("/api/docs/{filename}", dependencies=auth)
+    def download_doc(filename: str):
+        match = DOC_NAME_RE.fullmatch(filename)
+        if not match:
+            raise HTTPException(status_code=404, detail="Document not found")
+        name, fmt = match.groups()
+        path = _doc_file(name, fmt)
+        if not path:
+            raise HTTPException(status_code=404, detail="Document not found")
+        media_type = dict(DOC_FORMATS)[fmt]
+        return FileResponse(
+            path,
+            media_type=media_type,
+            filename=path.name,
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+        )
+
     if FRONTEND_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+        app.mount("/frontend", StaticFiles(directory=str(FRONTEND_DIR)), name="frontend")
 
         @app.get("/", response_class=HTMLResponse)
         def index():

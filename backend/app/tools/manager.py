@@ -5,6 +5,7 @@ Request -> schema validation -> permission check -> confirmation (if required)
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -17,7 +18,7 @@ from app.security.audit import AuditLogger
 from app.security.permissions import ConfirmationStore, PathPolicy, PermissionLevel, SecurityError
 from app.tools.apps import AppRegistry
 from app.tools.base import Tool, ToolContext
-from app.tools.builtin import build_tools
+from app.tools.registry import build_tools
 
 logger = logging.getLogger("zimba.manager")
 
@@ -31,6 +32,7 @@ class Outcome:
     data: Optional[Dict[str, Any]] = None
     confirmation_token: Optional[str] = None
     expires_in: Optional[int] = None
+    voice_confirm: Optional[bool] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -41,7 +43,18 @@ class Outcome:
             "data": self.data,
             "confirmation_token": self.confirmation_token,
             "expires_in": self.expires_in,
+            "voice_confirm": self.voice_confirm,
         }
+
+
+def _permission_question(description: str) -> str:
+    """Phrase a level-2 description as a polite question ("Sir, can I ...?")."""
+    body = " ".join(str(description or "").strip().split()).rstrip(".?!").strip()
+    if not body:
+        body = "do that"
+    if body.lower().startswith("sir,"):
+        return body if body.endswith("?") else body + "?"
+    return f"Sir, can I {body[0].lower() + body[1:]}?"
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -73,6 +86,14 @@ class ToolManager:
             store=store,
             apps=apps,
         )
+
+    def attach_voice(self, voice: Any) -> None:
+        """Give voice-control tools access to the running voice service (None in tests/CLI)."""
+        self.ctx = dataclasses.replace(self.ctx, voice=voice)
+
+    def attach_battery(self, battery: Any) -> None:
+        """Give the battery-watch tool access to the background battery watcher."""
+        self.ctx = dataclasses.replace(self.ctx, battery=battery)
 
     # -- introspection -----------------------------------------------------
     def specs(self) -> List[Dict[str, Any]]:
@@ -113,10 +134,17 @@ class ToolManager:
                 tool.precheck(params, self.ctx)
         except SecurityError as exc:
             return self._finish("tool_request", tool, arguments, Outcome(tool.name, "denied", str(exc), level))
-        if tool.level >= PermissionLevel.HIGH:
+        # Level 3 always asks. Level 2 also asks unless ZIMBA_CONFIRM_FROM_LEVEL=3.
+        # Only level 2 may be confirmed by saying/typing "so"; level 3 needs the page button.
+        if level >= self.settings.confirm_level or tool.level >= PermissionLevel.HIGH:
             try:
-                description = tool.describe(params, self.ctx) if tool.describe else f"Run {tool.name}"
-                pending = self.confirmations.create(tool.name, params.model_dump(), description)
+                description = tool.describe(params, self.ctx) if tool.describe else f"run {tool.name}"
+                description = _permission_question(description)
+                can_confirm_by_voice = level < int(PermissionLevel.HIGH)
+                pending = self.confirmations.create(
+                    tool.name, params.model_dump(), description,
+                    level=level, voice_confirm=can_confirm_by_voice,
+                )
             except SecurityError as exc:
                 return self._finish("tool_request", tool, arguments, Outcome(tool.name, "denied", str(exc), level))
             return self._finish(
@@ -124,6 +152,7 @@ class ToolManager:
                 Outcome(
                     tool.name, "confirmation_required", description, level,
                     confirmation_token=pending.token, expires_in=self.confirmations.ttl,
+                    voice_confirm=can_confirm_by_voice,
                 ),
             )
         return self._run(tool, params, arguments, "tool_execution")

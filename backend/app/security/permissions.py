@@ -71,6 +71,8 @@ class PendingAction:
     arguments: Dict[str, Any]
     description: str
     expires_at: float
+    level: int = 0
+    voice_confirm: bool = False
 
 
 class ConfirmationStore:
@@ -89,7 +91,14 @@ class ConfirmationStore:
         for token in [t for t, item in self._items.items() if item.expires_at <= now]:
             del self._items[token]
 
-    def create(self, tool: str, arguments: Dict[str, Any], description: str) -> PendingAction:
+    def create(
+        self,
+        tool: str,
+        arguments: Dict[str, Any],
+        description: str,
+        level: int = 0,
+        voice_confirm: bool = False,
+    ) -> PendingAction:
         with self._lock:
             self._purge()
             if len(self._items) >= self.MAX_PENDING:
@@ -100,6 +109,8 @@ class ConfirmationStore:
                 arguments=dict(arguments),
                 description=description,
                 expires_at=self._clock() + self.ttl,
+                level=int(level),
+                voice_confirm=bool(voice_confirm),
             )
             self._items[item.token] = item
             return item
@@ -113,3 +124,23 @@ class ConfirmationStore:
         if item is None:
             raise SecurityError("This confirmation is unknown, expired, or was already used")
         return item
+
+    def peek(self, token: Any) -> PendingAction:
+        """Look at a pending action without consuming it."""
+        if not isinstance(token, str):
+            raise SecurityError("This confirmation is unknown, expired, or was already used")
+        with self._lock:
+            self._purge()
+            item = self._items.get(token)
+        if item is None:
+            raise SecurityError("This confirmation is unknown, expired, or was already used")
+        return item
+
+    def latest(self, voice_confirm: Any = None) -> PendingAction:
+        """The most recently created unexpired pending action (optionally filtered)."""
+        with self._lock:
+            self._purge()
+            items = list(self._items.values())
+        if voice_confirm is not None:
+            items = [item for item in items if item.voice_confirm == bool(voice_confirm)]
+        return items[-1] if items else None

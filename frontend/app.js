@@ -17,17 +17,24 @@
     speakToggle: $("speak-toggle"), speakText: $("speak-text"),
     listenToggle: $("listen-toggle"), listenText: $("listen-text"), stopSpeaking: $("stop-speaking"),
     drawer: $("drawer"), drawerToggle: $("drawer-toggle"), drawerClose: $("drawer-close"),
+    docsList: $("docs-list"), docsEmpty: $("docs-empty"),
     shock: $("shock"),
   };
 
   const state = {
     conversationId: null, busy: false, online: false, checked: false, provider: "", speakOn: true,
     wantListening: false, listening: false, speaking: false, speakPending: false, recognition: null,
+    hearing: "", correction: false, docsLoaded: false, docsLoading: false,
   };
   // Offline voice (clap or "Zimba" wake, Windows speech engine) is run by the backend. This mirrors its state.
-  const voice = { enabled: false, clap: false, speech: false, listening: true, awake: false, speaking: false, since: 0 };
+  const voice = {
+    enabled: false, clap: false, speech: false, listening: true, awake: false, speaking: false,
+    muted: false, clap_count: 3, voice_gender: "male", since: 0,
+  };
   // What the caption is showing. A reply stays until the next command, a wake or a sleep.
   const ui = { reply: null, replyId: 0, replySpeaking: false, pending: 0, ledger: 0, lineKey: "", expiry: 0 };
+  // Confirmation cards currently on screen, so a "so" typed or spoken answer can settle them.
+  const openConfirms = [];
 
   const SpeechRecognitionImpl = window.SpeechRecognition || window.webkitSpeechRecognition;
   const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
@@ -295,11 +302,17 @@
       const hint = voice.speech && voice.listening ? 'Say "Zimba" to interrupt' : "";
       return { orb: "speaking", label: "Speaking", hint };
     }
-    if (voice.awake || state.listening) return { orb: "listening", label: "Listening", hint: "Go ahead, I am listening." };
+    if (voice.awake || state.listening) {
+      if (state.correction) return { orb: "listening", label: "Check the words", hint: "Edit the words in the box if needed, then press Send." };
+      if (state.hearing) return { orb: "listening", label: "Listening", hint: `Hearing: ${state.hearing}` };
+      return { orb: "listening", label: "Listening", hint: "Go ahead, I am listening." };
+    }
+    if (state.correction) return { orb: "idle", label: "Check the words", hint: "Edit the words in the box if needed, then press Send." };
     if (ui.pending > 0) return { orb: "idle", label: "Waiting for you", hint: "Confirm or cancel below." };
     if (voice.enabled && voice.listening && (voice.clap || voice.speech)) {
       if (ui.reply) return { orb: "idle", label: "Ready", hint: "" }; // keep the reply readable until it expires
-      const how = voice.clap && voice.speech ? 'Clap twice or say "Zimba"' : voice.clap ? "Clap twice" : 'Say "Zimba"';
+      const claps = Number(voice.clap_count) > 0 ? Number(voice.clap_count) : 3;
+      const how = voice.clap && voice.speech ? `Clap ${claps} times or say "Zimba"` : voice.clap ? `Clap ${claps} times` : 'Say "Zimba"';
       return { orb: "asleep", label: "Asleep", hint: how + " to wake me." };
     }
     if (voice.enabled && !voice.listening) return { orb: "idle", label: "Mic off", hint: "The microphone is closed. Type a command or turn it on." };
@@ -347,12 +360,14 @@
     els.connPill.dataset.tone = tone;
   }
 
+  const voiceOn = () => (voice.enabled ? !voice.muted : state.speakOn);
+
   function renderToggles() {
     els.listenToggle.hidden = !voice.enabled;
     els.listenToggle.setAttribute("aria-pressed", String(voice.listening));
     els.listenText.textContent = voice.listening ? "Mic on" : "Mic off";
-    els.speakToggle.setAttribute("aria-pressed", String(state.speakOn));
-    els.speakText.textContent = state.speakOn ? "Voice on" : "Voice off";
+    els.speakToggle.setAttribute("aria-pressed", String(voiceOn()));
+    els.speakText.textContent = voiceOn() ? "Voice on" : "Voice muted";
   }
 
   // ===========================================================================================
@@ -419,9 +434,11 @@
   // ===========================================================================================
   // Replies are spoken by the backend's offline engine when it has one. Otherwise the browser speaks,
   // preferring voices installed on this computer so that it still works with no internet.
+  const MALE_VOICE_NAMES = /\b(david|mark|george|james|daniel|alex|fred|guy|ryan|christopher|eric|roger|thomas|brian|matthew|liam|william|joe|aaron|adam|andrew|ben|brandon|jacob|nathan|oliver)\b/i;
   function localVoice() {
     const voices = window.speechSynthesis.getVoices();
-    return voices.find((v) => v.localService && /^en/i.test(v.lang)) || voices.find((v) => v.localService) || null;
+    const english = voices.filter((v) => v.localService && /^en/i.test(v.lang));
+    return english.find((v) => MALE_VOICE_NAMES.test(v.name)) || english[0] || voices.find((v) => v.localService) || null;
   }
 
   let pendingTimer = 0;
@@ -442,7 +459,7 @@
   }
 
   function speak(text) {
-    if (!state.speakOn || !text) return;
+    if (!voiceOn() || !text) return;
     if (voice.enabled && voice.speech) {
       ui.replySpeaking = true;
       setPending(true);
@@ -476,7 +493,8 @@
     box.setAttribute("aria-label", "Confirmation needed");
     const tag = document.createElement("p");
     tag.className = "tag";
-    tag.textContent = "Confirmation needed";
+    const level = confirmation.level === null || confirmation.level === undefined ? "" : ` (level ${confirmation.level})`;
+    tag.textContent = `Confirmation needed${level}`;
     const what = document.createElement("div");
     what.className = "what";
     what.textContent = confirmation.description || "This action needs your confirmation.";
@@ -489,30 +507,48 @@
     const result = document.createElement("div");
     result.className = "result";
     const seconds = Number(confirmation.expires_in) > 0 ? Number(confirmation.expires_in) : 120;
-    result.textContent = `Expires in ${seconds >= 90 ? Math.round(seconds / 60) + " minutes" : seconds + " seconds"}. Only a click here confirms it, never your voice.`;
+    const lifetime = `Expires in ${seconds >= 90 ? Math.round(seconds / 60) + " minutes" : seconds + " seconds"}.`;
+    const canVoice = confirmation.voice_confirm === true;
+    const how = canVoice
+      ? 'You can also answer "so" aloud or type "so".'
+      : "This is a level 3 action: only a click here confirms it, never your voice.";
+    result.textContent = `${lifetime} ${how}`;
     actions.append(yes, no);
     box.append(tag, what, actions, result);
     els.confirms.append(box);
     ui.pending += 1;
     let settled = false;
+    let expiry = 0;
 
-    function finish(outcomeLabel) {
+    function finish(outcomeLabel, message) {
       if (settled) return;
       settled = true;
+      clearTimeout(expiry);
       actions.hidden = true;
       tag.textContent = outcomeLabel;
       box.classList.add("done");
       box.setAttribute("aria-label", outcomeLabel);
+      if (message) result.textContent = message;
       ui.pending = Math.max(0, ui.pending - 1);
+      const index = openConfirms.indexOf(entry);
+      if (index !== -1) openConfirms.splice(index, 1);
       setTimeout(() => box.remove(), 6000);
       refresh();
     }
 
-    const expiry = setTimeout(() => {
+    const entry = {
+      tool: confirmation.tool || "",
+      resolveFromChat(event) {
+        const label = event.status === "ok" ? "Confirmed" : event.status === "cancelled" ? "Cancelled" : "Not completed";
+        finish(label, event.message || "");
+      },
+    };
+    if (entry.tool) openConfirms.push(entry);
+
+    expiry = setTimeout(() => {
       if (settled) return;
       yes.disabled = true; no.disabled = true;
-      result.textContent = "This confirmation expired. Ask again to get a new one.";
-      finish("Expired");
+      finish("Expired", "This confirmation expired. Ask again to get a new one.");
     }, seconds * 1000);
 
     async function resolve(approve) {
@@ -522,15 +558,12 @@
           method: "POST",
           body: JSON.stringify({ token: confirmation.token, approve, conversation_id: state.conversationId }),
         });
-        clearTimeout(expiry);
         addLedger(outcome);
-        result.textContent = outcome.message;
         setReply(outcome.message, outcome.status === "failed" || outcome.status === "denied");
         addMessage("assistant", outcome.message);
-        finish(approve ? (outcome.status === "ok" ? "Confirmed" : "Not completed") : "Cancelled");
+        finish(approve ? (outcome.status === "ok" ? "Confirmed" : "Not completed") : "Cancelled", outcome.message);
         speak(outcome.message);
       } catch (err) {
-        clearTimeout(expiry);
         result.textContent = err.message + " Ask again to get a new confirmation.";
         finish("Not completed");
       }
@@ -548,6 +581,8 @@
     clearReply();
     addMessage("user", text);
     els.input.value = "";
+    state.hearing = "";
+    state.correction = false;
     state.busy = true;
     refresh();
     try {
@@ -558,7 +593,13 @@
       const reply = String(result.reply || "");
       setReply(reply || "Done.");
       addMessage("assistant", reply || "Done.");
-      (result.tool_events || []).forEach(addLedger);
+      (result.tool_events || []).forEach((event) => {
+        addLedger(event);
+        if (event.status !== "confirmation_required" && event.status !== "confirmation_requested") {
+          const index = openConfirms.findIndex((c) => c.tool === event.tool);
+          if (index !== -1) openConfirms[index].resolveFromChat(event);
+        }
+      });
       state.busy = false;
       if (result.confirmation) renderConfirmation(result.confirmation);
       speak(reply);
@@ -584,12 +625,27 @@
     if (state.recognition) return state.recognition;
     const rec = new SpeechRecognitionImpl();
     rec.lang = navigator.language || "en-US";
-    rec.interimResults = false;
-    rec.onstart = () => { state.listening = true; refresh(); };
+    rec.interimResults = true;
+    rec.onstart = () => { state.listening = true; state.hearing = ""; state.correction = false; refresh(); };
     rec.onresult = (e) => {
+      let interim = "", finalText = "";
       for (let i = e.resultIndex; i < e.results.length; i += 1) {
-        if (e.results[i].isFinal) send(e.results[i][0].transcript.trim());
+        const words = String(e.results[i][0].transcript || "").trim();
+        if (e.results[i].isFinal) finalText += (finalText ? " " : "") + words;
+        else interim += (interim ? " " : "") + words;
       }
+      if (finalText) {
+        // Leave the words in the box so they can be corrected before sending.
+        state.hearing = "";
+        state.correction = true;
+        els.input.value = finalText;
+        state.wantListening = false;
+        if (!window.matchMedia("(pointer: coarse)").matches) els.input.focus();
+      } else if (interim) {
+        state.hearing = interim;
+        els.input.value = interim;
+      }
+      refresh();
     };
     rec.onerror = (e) => {
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
@@ -638,12 +694,99 @@
     } catch (err) { showBanner(err.message); }
   });
 
-  els.speakToggle.addEventListener("click", () => {
+  els.speakToggle.addEventListener("click", async () => {
+    if (voice.enabled) {
+      const next = !voice.muted;
+      voice.muted = next;
+      renderToggles();
+      refresh();
+      try {
+        await api("/api/voice/muted", { method: "POST", body: JSON.stringify({ muted: next }) });
+        if (next) stopSpeaking();
+      } catch (err) {
+        showBanner(err.message);
+        loadVoiceStatus();
+      }
+      return;
+    }
     state.speakOn = !state.speakOn;
     renderToggles();
     if (!state.speakOn) stopSpeaking();
   });
   els.stopSpeaking.addEventListener("click", stopSpeaking);
+
+  // downloadable documents (SRS and change log) shown in the activity drawer
+  const DOC_LABELS = { pdf: "PDF", docx: "Word", md: "Markdown" };
+  function formatSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  async function downloadDoc(doc, fmt) {
+    try {
+      const response = await fetch(fmt.url, { headers: { "X-Zimba-Token": token } });
+      if (!response.ok) throw new Error(`Download failed (${response.status}).`);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fmt.filename;
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showBanner(`Downloaded ${fmt.filename}`, "info");
+    } catch (err) {
+      showBanner(err.message || "Download failed.");
+    }
+  }
+  function renderDocs(documents) {
+    els.docsList.textContent = "";
+    let total = 0;
+    (documents || []).forEach((doc) => {
+      const li = document.createElement("li");
+      li.className = "doc-item";
+      const title = document.createElement("span");
+      title.className = "doc-title";
+      title.textContent = doc.title || doc.name;
+      li.appendChild(title);
+      const formats = document.createElement("span");
+      formats.className = "doc-formats";
+      (doc.formats || []).forEach((fmt) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "doc-btn";
+        const label = DOC_LABELS[fmt.format] || String(fmt.format).toUpperCase();
+        const size = formatSize(Number(fmt.size));
+        button.textContent = size ? `${label} | ${size}` : label;
+        button.setAttribute("aria-label", `Download ${doc.title} as ${label}`);
+        button.addEventListener("click", () => downloadDoc(doc, fmt));
+        formats.appendChild(button);
+        total += 1;
+      });
+      li.appendChild(formats);
+      els.docsList.appendChild(li);
+    });
+    els.docsEmpty.hidden = total > 0;
+    if (total === 0) els.docsEmpty.textContent = "No documents are available yet.";
+  }
+  async function loadDocs() {
+    if (state.docsLoading || state.docsLoaded) return;
+    state.docsLoading = true;
+    try {
+      const body = await api("/api/docs");
+      renderDocs(body.documents);
+      state.docsLoaded = true;
+    } catch (err) {
+      state.docsLoaded = false;
+      els.docsEmpty.hidden = false;
+      els.docsEmpty.textContent = err.message || "Could not load documents.";
+    } finally {
+      state.docsLoading = false;
+    }
+  }
 
   // activity drawer
   function setDrawer(open) {
@@ -653,6 +796,7 @@
       els.drawerClose.focus();
       const body = els.drawer.querySelector(".drawer-body");
       body.scrollTop = 0;
+      loadDocs();
     } else {
       els.drawerToggle.focus();
     }
@@ -683,16 +827,48 @@
       case "wake":
         // A wake also cuts off anything being spoken, so clear the speaking flags the backend will not repeat.
         voice.awake = true; voice.speaking = false; state.speaking = false; ui.replySpeaking = false;
+        state.hearing = ""; state.correction = false;
         setPending(false);
         if ("speechSynthesis" in window) window.speechSynthesis.cancel();
         clearReply();
         if (!voice.speech) startBrowserListening(); // no offline recognizer: fall back to the browser's
         break;
-      case "sleep": voice.awake = false; break;
-      case "heard": send(event.text); break;
+      case "sleep":
+        voice.awake = false;
+        state.hearing = "";
+        break;
+      case "hearing":
+        // Stream partial words while listening so they can be seen and corrected.
+        if (event.text) {
+          state.hearing = String(event.text);
+          state.correction = false;
+          els.input.value = state.hearing;
+        }
+        break;
+      case "heard":
+        // Put the final words in the box for correction instead of sending them immediately.
+        state.hearing = "";
+        state.correction = true;
+        els.input.value = String(event.text || "");
+        if (!window.matchMedia("(pointer: coarse)").matches) els.input.focus();
+        break;
       case "speech_start": voice.speaking = true; setPending(false); break;
       case "speech_done": voice.speaking = false; if (!state.speaking) ui.replySpeaking = false; break;
       case "listening": voice.listening = !!event.on; if (!event.on) voice.awake = false; renderToggles(); break;
+      case "muted":
+        voice.muted = !!event.muted;
+        renderToggles();
+        if (voice.muted && "speechSynthesis" in window) window.speechSynthesis.cancel();
+        break;
+      case "battery": {
+        const message = String(event.message || "The battery is low. Please plug in the charger.");
+        setReply(message);
+        addMessage("assistant", message);
+        addLedger({ tool: "battery", status: "ok", message, level: 0 });
+        showBanner(message, "warn");
+        if (!event.spoken) speak(message);
+        break;
+      }
       case "ready": loadVoiceStatus(); break;
       case "error": showBanner(event.message || "The voice system reported an error."); break;
       default: break;
@@ -703,7 +879,7 @@
   async function pollVoice() {
     let after = null;
     for (;;) {
-      if (!state.online || !voice.enabled) { await pause(3000); continue; }
+      if (!state.online) { await pause(3000); continue; }
       if (after === null) after = voice.since;
       try {
         const body = await api(`/api/voice/events?after=${after}&wait=15`);
@@ -739,6 +915,7 @@
     }
     state.checked = true;
     if (state.online && !was) await loadVoiceStatus();
+    if (state.online) loadDocs();
     refresh();
     setTimeout(checkHealth, state.online ? 20000 : 4000);
   }
